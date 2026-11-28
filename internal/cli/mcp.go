@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -16,6 +17,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -31,6 +33,7 @@ import (
 	"github.com/cloud-ru/evo-cmcp/internal/mcp"
 	"github.com/cloud-ru/evo-cmcp/internal/output"
 	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	"github.com/cloud-ru/evo-cmcp/internal/updatecheck"
 )
 
 // envBearerToken holds the token clients must present in HTTP mode. It is
@@ -217,6 +220,7 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 			i18n.T("Drop one of the two flags.", "Уберите один из двух флагов."))
 	}
 	srv := newMCPServer(allowProjects)
+	attachMCPUpdateCheck(cmd.Context(), srv)
 	if err := srv.SetToolsets(toolsets); err != nil {
 		return clerrors.Wrap(clerrors.CodeUsage, i18n.Tf("--toolsets: %v", "--toolsets: %v", err),
 			i18n.T("Groups are listed by 'evo tools list'.", "Группы — в выводе 'evo tools list'."), err)
@@ -261,6 +265,10 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 	}, nil)
 }
 
+// toolsetsWarning is the warning of evo mcp without --toolsets: every tool
+// goes to the client in every session, and its schemas cost the model's
+// context on each request (~30 thousand tokens a request in the LLM run of
+// Grok on 1.6.0).
 func toolsetsWarning(listed []mcp.Tool) string {
 	b, _ := json.Marshal(listed)
 	return fmt.Sprintf("no --toolsets: all %d tools (~%d KB of descriptions and schemas) go to the client in every session; "+
@@ -284,6 +292,58 @@ func newMCPServer(allowProjects []string) *mcp.Server {
 	return srv
 }
 
+// attachMCPUpdateCheck reads the local update cache synchronously before the
+// MCP server accepts initialize, then starts one background refresh (at most
+// once per 24h) for subsequent sessions. Repeated HTTP initialize calls read
+// in-memory state and deliver the notice at most once per 24h per version.
+func attachMCPUpdateCheck(ctx context.Context, srv *mcp.Server) {
+	if updatecheck.Disabled(version) {
+		return
+	}
+	var current atomic.Pointer[updatecheck.Notice]
+	cached := updatecheck.ReadCached(version)
+	current.Store(&cached)
+
+	go func() {
+		refreshed := updatecheck.RefreshIfStale(ctx, version, 5*time.Second)
+		current.Store(&refreshed)
+	}()
+
+	var mu sync.Mutex
+	var memNotifiedFor string
+	var memNotifiedAt time.Time
+	srv.SetUpdateNotice(func() string {
+		n := current.Load()
+		if n == nil || !n.Available {
+			return ""
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		now := time.Now().UTC()
+		if memNotifiedFor == n.Latest && !memNotifiedAt.IsZero() && now.Sub(memNotifiedAt) < updatecheck.RefreshInterval {
+			return ""
+		}
+		if !updatecheck.ShouldNotifyMCP(*n) {
+			memNotifiedFor = n.Latest
+			memNotifiedAt = now
+			return ""
+		}
+		updatecheck.MarkNotifiedMCP(n.Latest)
+		memNotifiedFor = n.Latest
+		memNotifiedAt = now
+		return updatecheck.FormatMCPInstruction(*n)
+	})
+}
+
+// sessionTargets are the project and the zone of an evo mcp session
+// (findings ledger 1.8, № 3 and № 66; «Риск», conclusions 36 п. 4(а) and
+// 62): the configuration is read on every call — a rotated key needs no
+// restart — but a person editing the profile for their own CLI work does
+// not move a live agent session to another project or zone. They are
+// taken at the start, or at the first call that resolves the
+// configuration when there was none yet (a client started after evo agent
+// setup, before evo login). A call that names its own project_id or zone
+// keeps it.
 type sessionTargets struct {
 	mu              sync.Mutex
 	set             bool
@@ -398,6 +458,9 @@ func mcpEngineFactory(allowProjects []string, targets *sessionTargets) func(map[
 	}
 }
 
+// checkAllowedProject refuses an engine for a project outside --allow-project
+// (QA P4). Every tool that reaches the cloud builds its engine through the
+// factory, so this covers project_id arguments and the server's own project.
 func checkAllowedProject(allowed []string, project string) error {
 	if len(allowed) == 0 {
 		return nil
@@ -425,6 +488,11 @@ func runMCPStdio(ctx context.Context, srv *mcp.Server) error {
 	return srv.RunContext(ctx, os.Stdin, os.Stdout)
 }
 
+// minBearerTokenLen is the shortest bearer token the HTTP server takes on
+// an address open to the network; on loopback a shorter one starts with a
+// warning (bearerTokenWarning). 32 random characters, as "openssl rand
+// -hex 32" gives 64 (security audit 19.10, SEC-9; D45: refused off
+// loopback since 1.3.1).
 const minBearerTokenLen = 32
 
 // bearerTokenWarning is the startup warning about a short bearer token, ""
@@ -443,6 +511,9 @@ func bearerTokenWarning(token string) string {
 func httpAuthToken(addr, mode, envToken string) (string, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
+		// Neither the address nor the parser's error (which quotes it) is
+		// repeated: the value may be anything typed, a secret included
+		// (#2353).
 		return "", clerrors.New(clerrors.CodeUsage, i18n.T("invalid --http address", "недопустимый адрес --http"),
 			i18n.T("Use HOST:PORT or :PORT, e.g. --http :8080 or --http 127.0.0.1:8080",
 				"Укажите ХОСТ:ПОРТ или :ПОРТ, например --http :8080 или --http 127.0.0.1:8080"))
@@ -458,8 +529,13 @@ func httpAuthToken(addr, mode, envToken string) (string, error) {
 					"Задайте в %s длинную случайную строку (например, openssl rand -hex 32) "+
 						"или используйте --auth none с адресом loopback (--http 127.0.0.1:8080)", envBearerToken))
 		}
+		// A short token guards a server every host of the network can
+		// reach: it does not start (D45). On loopback only this machine
+		// reaches it, and the warning says it.
 		if len(envToken) < minBearerTokenLen && !mcp.LoopbackHost(host) {
 			return "", clerrors.New(clerrors.CodeConfigInvalid,
+				// The address is not repeated: its host is any text typed
+				// (Астра, #2370).
 				i18n.Tf("%s is shorter than %d characters: the HTTP server on a non-loopback address does not start with it",
 					"%s короче %d символов: HTTP-сервер на адресе не loopback с ним не запускается", envBearerToken, minBearerTokenLen),
 				i18n.Tf("Set %s to a long random string (e.g. openssl rand -hex 32), or listen on a loopback address (--http 127.0.0.1:8080)",
@@ -469,6 +545,8 @@ func httpAuthToken(addr, mode, envToken string) (string, error) {
 	case authNone:
 		if !mcp.LoopbackHost(host) { // an empty host (":8080") is every interface
 			return "", clerrors.New(clerrors.CodeUsage,
+				// The address is not repeated: its host is any text typed
+				// (Астра, #2370).
 				i18n.T("--auth none is only allowed on a loopback address",
 					"--auth none допускается только на адресе loopback"),
 				i18n.T("Use --http 127.0.0.1:PORT for a local server, or --auth bearer with ",
@@ -477,15 +555,30 @@ func httpAuthToken(addr, mode, envToken string) (string, error) {
 		return "", nil
 	default:
 		return "", clerrors.New(clerrors.CodeUsage,
+			// The value is not repeated: a token typed into --auth by
+			// mistake would be printed (Астра, #2370).
 			i18n.T("unknown --auth value", "неизвестное значение --auth"),
 			i18n.T("Use --auth bearer or --auth none", "Допустимо --auth bearer или --auth none"))
 	}
 }
 
+// newMCPHealthcheckCmd is the Docker HEALTHCHECK of the image: the
+// distroless base has no shell or curl, so the binary probes itself.
+// healthTarget is the address a healthcheck probed as its answer and errors
+// name it: scheme, host and path, without the userinfo, the query and the
+// fragment, where a password or a token rides (Астра #2381).
 func healthTarget(u *neturl.URL) string {
 	return (&neturl.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
 }
 
+// healthFailure is the error of a healthcheck's request: the class of the
+// failure and the address probed (healthTarget), never the text of the
+// error of net/http. That text may carry an address of its own — a
+// Location of a redirect that did not parse — into which the server may
+// copy the user, the password and the query of the request, encoded or
+// reordered; no list of replacements holds every form of them (Астра
+// #2381, #2511; «Риск», the condition of #2511). The error it wraps stays
+// in the chain: what reads the kind of a failure of the network reads it.
 type healthFailure struct {
 	err    error
 	target string
@@ -536,6 +629,10 @@ func newMCPHealthcheckCmd() *cobra.Command {
 			ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Second)
 			defer cancel()
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			// The parse error repeats the address, its password too; an
+			// address with no scheme of HTTP or no host turns the value
+			// into the scheme or the path of the request, which its error
+			// repeats as well: refused before the request («Риск», 368).
 			if err != nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.Host == "" {
 				return errors.New(i18n.T("healthcheck: the address is not a URL of http or https with a host",
 					"проверка состояния: адрес — не URL http или https с хостом"))
@@ -547,6 +644,9 @@ func newMCPHealthcheckCmd() *cobra.Command {
 			}
 			defer resp.Body.Close()
 			_, _ = io.Copy(io.Discard, resp.Body)
+			// The code alone: the reason phrase is the server's text, which
+			// may repeat the user, the password or the query of the
+			// request (Астра, #2381 reopened).
 			if resp.StatusCode != http.StatusOK {
 				return fmt.Errorf(i18n.T("healthcheck: %s answered HTTP %d", "проверка состояния: %s ответил HTTP %d"), target, resp.StatusCode)
 			}

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package config
@@ -57,6 +58,10 @@ type Credentials struct {
 	Login *LoginKey `yaml:"login,omitempty"`
 }
 
+// LoginKey is the access key evo login made (release plan 1.8, B-3): logout
+// deletes it by AccessKeyID (R-25), the next login replaces it, and its
+// term names an expired key on a 401 (R-26). It belongs to KeyID: a key
+// set any other way drops it (ForKey).
 type LoginKey struct {
 	ServiceAccountID string `yaml:"service_account_id"`
 	AccessKeyID      string `yaml:"access_key_id"`
@@ -77,8 +82,16 @@ func (c *Credentials) ForKey(keyID, secret string) {
 }
 
 type settingsFile struct {
-	Journal  bool               `yaml:"journal,omitempty"`
-	Profiles map[string]Profile `yaml:"profiles"`
+	// Journal: the session journal of evo is on (D46, internal/journal).
+	// It belongs to the machine, not to a profile: one file for the whole
+	// dogfood, whatever profile a call uses.
+	Journal bool `yaml:"journal,omitempty"`
+	// UpdateCheck: whether evo doctor and evo mcp may check
+	// https://github.com/cloud-ru/evo-cmcp/releases/latest for newer releases.
+	// Nil means enabled (default); false disables it on this machine across
+	// all profiles.
+	UpdateCheck *bool              `yaml:"update_check,omitempty"`
+	Profiles    map[string]Profile `yaml:"profiles"`
 }
 
 type credentialsFile struct {
@@ -521,9 +534,20 @@ func DeleteProfile(name string) error {
 	return nil
 }
 
+// JournalEnabled reports whether the session journal is on in config.yaml
+// (D46). A file that cannot be read keeps it off: the journal never stands
+// in the way of a call.
 func JournalEnabled() bool {
 	s, err := readSettingsFile()
 	return err == nil && s.Journal
+}
+
+// UpdateCheckDisabled reports whether config.yaml explicitly disables update
+// checks via update_check: false. A missing or unreadable file keeps checks
+// enabled without emitting warnings.
+func UpdateCheckDisabled() bool {
+	s, err := readSettingsFile()
+	return err == nil && s.UpdateCheck != nil && !*s.UpdateCheck
 }
 
 // SetJournal turns the session journal on or off in config.yaml, keeping

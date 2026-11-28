@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -33,9 +34,58 @@ import (
 	"github.com/cloud-ru/evo-cmcp/internal/product"
 	"github.com/cloud-ru/evo-cmcp/internal/provision"
 	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	"github.com/cloud-ru/evo-cmcp/internal/updatecheck"
 )
 
+// sshDial is the check of port 22 the engines of the CLI make (SSHDial):
+// a TCP connect. Tests of the CLI answer with documentation addresses
+// (203.0.113.0/24): TestMain replaces it with «no answer» and no connect,
+// so a network that answers those addresses (a proxy, a VPN) does not
+// decide a test (release plan 1.9, «Тест … ходит в настоящую сеть»; the
+// guard of «Процесс · 1.9 (3)» found this connect).
 var sshDial = engine.DialSSH
+
+// isStderrTTY is overridden in tests to exercise the interactive CLI update notice.
+var isStderrTTY = func() bool { return output.IsTTY(int(os.Stderr.Fd())) }
+
+func isUpdateNoticeExcluded(cmd *cobra.Command) bool {
+	if cmd == nil || cmd.Hidden {
+		return true
+	}
+	// Strip the root binary name ("evo" or "cloudru-vm") and compare full path.
+	path := strings.TrimSpace(cmd.CommandPath())
+	_, sub, ok := strings.Cut(path, " ")
+	if !ok {
+		return true
+	}
+	sub = strings.TrimSpace(sub)
+	switch sub {
+	case "", "mcp", "doctor", "completion", "__complete", "__completeNoDesc",
+		"version", "help", "login", "agent setup", "tools call":
+		return true
+	}
+	for _, prefix := range []string{"mcp ", "completion ", "help "} {
+		if strings.HasPrefix(sub, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// maybePrintUpdateNotice reads only the local update cache (zero network) and
+// prints a single stderr line for interactive non-JSON commands at most once
+// per 24 hours per latest version.
+func maybePrintUpdateNotice(cmd *cobra.Command) {
+	if flagJSON || !isStderrTTY() || isUpdateNoticeExcluded(cmd) {
+		return
+	}
+	n := updatecheck.ReadCached(version)
+	if !n.Available || !updatecheck.ShouldNotifyCLI(n) {
+		return
+	}
+	fmt.Fprintln(cmd.ErrOrStderr(), updatecheck.FormatCLI(n))
+	updatecheck.MarkNotifiedCLI(n.Latest)
+}
 
 // Build identity, passed to Main by cmd/evo (and the legacy cmd/cloudru-vm),
 // whose own variables a release build sets through goreleaser:
@@ -122,7 +172,17 @@ func run(args []string) int {
 	}()
 
 	commandStarted = false
-
+	// --json is the machine's answer, as the JSON of a tool over MCP, and
+	// evo mcp answers in English (docs/auth.md): English whatever the
+	// language of the person (D6). One point for the whole run, chosen
+	// before anything is printed: the rename notice of the legacy alias and
+	// the warning of the migration of the settings (Астра, #2440, #2443),
+	// cobra's refusal of the flags of evo mcp before runMCP (release audit,
+	// REL-12), the answer and its error. The tree speaks the language it is
+	// built in (help, usage), so it is built after the choice; --json is
+	// known from the arguments, evo mcp only from the tree, which is then
+	// built again. The server keeps English for as long as it serves; a
+	// --json run gives the language back.
 	if jsonRequested(args) {
 		defer i18n.SetLang(i18n.Lang())
 		i18n.SetLang(i18n.EN)
@@ -157,6 +217,7 @@ func run(args []string) int {
 	journal.Begin(journal.SurfaceCLI, currentVersion().Version)
 	cmd, err := rootCmd.ExecuteContextC(ctx)
 	if err == nil {
+		maybePrintUpdateNotice(cmd)
 		return clerrors.ExitOK
 	}
 	if ctx.Err() != nil && !stderrors.Is(err, context.Canceled) {
@@ -167,7 +228,9 @@ func run(args []string) int {
 		cmd = rootCmd
 	}
 	if !commandStarted && cmd == rootCmd {
-
+		// "evo --bogus vm list": cobra strips a flag it does not know as
+		// if it took a value, loses "vm" and answers "unknown command
+		// "list"" (QA-17). The unknown flag is the error.
 		if ferr := leadingUnknownFlag(rootCmd, args); ferr != nil {
 			err = ferr
 		}
@@ -285,6 +348,10 @@ func asGroup(cmd *cobra.Command) *cobra.Command {
 	return cmd
 }
 
+// helpTopicsUnechoed makes "evo help <topic>" answer a topic that is no
+// command without repeating it: cobra's help printed «Unknown help topic
+// [`<topic>`]», and the word may be a secret typed in the wrong place
+// (#2353). As cobra's, it prints the usage and exits 0.
 func helpTopicsUnechoed(root *cobra.Command) {
 	root.InitDefaultHelpCmd()
 	for _, c := range root.Commands() {
@@ -310,6 +377,10 @@ func helpTopicsUnechoed(root *cobra.Command) {
 	}
 }
 
+// unknownSubcommand is the Args of a command with subcommands: an argument
+// that is none of them is "unknown command", with the subcommands it may
+// have meant. The argument is not repeated: it may be a secret given in
+// the wrong place (#2334); the suggestions are names of evo.
 func unknownSubcommand(cmd *cobra.Command, args []string) error {
 	if len(args) == 0 {
 		return nil
@@ -321,6 +392,9 @@ func unknownSubcommand(cmd *cobra.Command, args []string) error {
 	return stderrors.New(msg)
 }
 
+// noArgs is the Args of a command that takes no positional arguments. It
+// counts them and does not repeat them, as cobra.NoArgs does: one may be a
+// secret given in the wrong place (#2334).
 func noArgs(cmd *cobra.Command, args []string) error {
 	if len(args) == 0 {
 		return nil
@@ -376,7 +450,9 @@ func newRootCmd() *cobra.Command {
 					i18n.T("the value of EVO_LANG is not supported (en or ru): the output for a person is in Russian",
 						"значение EVO_LANG не поддерживается (en или ru): вывод на русском")})
 			}
-
+			// What a cut call of an earlier run may have left in the cloud
+			// (release plan 1.8, (и)): every command of this directory says
+			// it until it is settled; over MCP the first answer carries it.
 			if cwd, err := stateDir(); err == nil {
 				printWarnings(output.New(flagJSON, flagNoColor), reg.PendingNotes(cwd))
 			}
@@ -430,20 +506,24 @@ func newRootCmd() *cobra.Command {
 	groupCommands(cmd)
 	localizeHelp(cmd)
 	helpTopicsUnechoed(cmd)
-
+	// cobra adds completion on Execute, as a command without a run: it
+	// answered "completion tcsh" with its help and exit 0. As a group it
+	// refuses an unknown shell (USAGE, exit 1) (release audit, L-13).
 	cmd.InitDefaultCompletionCmd()
 	for _, c := range cmd.Commands() {
 		if c.Name() == "completion" {
 			asGroup(c)
 			zshMenuOfEvo(c)
-
+			// cobra builds the shells with cobra.NoArgs, which names
+			// the argument (#2334).
 			for _, shell := range c.Commands() {
 				shell.Args = noArgs
 			}
 		}
 	}
 	tabNoFiles(cmd)
-
+	// The root is a group too: left to cobra, an argument that is no
+	// command was named in its refusal, and it may be a secret (#2334).
 	asGroup(cmd)
 
 	return cmd
@@ -475,7 +555,9 @@ func buildEngine(flagOverrides map[string]any) (*engine.Engine, error) {
 
 	auth := tokenProvider(cfg)
 	cloud := provision.NewCloudRuAdapter(httpClient, "")
-
+	// Every compute request asks the provider for the token instead of
+	// using the one taken at the start: a long deploy outlived it (Fable
+	// on r3a). The provider renews it before it expires.
 	cloud.SetTokenSource(func(ctx context.Context) (string, error) {
 		tok, err := auth.Token(ctx)
 		return tok.Value, err
@@ -491,7 +573,8 @@ func buildEngine(flagOverrides map[string]any) (*engine.Engine, error) {
 		// for the VM to become active (default config.DefaultTimeout, the
 		// engine's own default).
 		Timings: engine.Timings{VMPollTimeout: time.Duration(cfg.Timeout) * time.Second},
-
+		// The preview of a VM says whether the project's quotas were
+		// checked (D60).
 		QuotaProbe: tools.QuotaProbe,
 		// Port 22 of the VM from here before the question of an update
 		// (M2).
@@ -695,6 +778,12 @@ func projectConfigPath() string {
 	return config.ProjectFile(".")
 }
 
+// handleError prints err to the printer's error writer: as text with the
+// hint of the CLIError found anywhere in the wrap chain, or, in JSON mode,
+// as {"error": {"code": N, "reason": "CODE", "message": "...", "hint": "...",
+// "details": {...}}}. The details of a tool's error answer are all in the
+// JSON; the text adds the one a person cannot get otherwise, the password
+// evo generated for a VM the call left coming up (FB121-1).
 func handleError(p *output.Printer, err error) {
 	code := clerrors.ExitCode(err)
 	var message, hint string
@@ -706,7 +795,9 @@ func handleError(p *output.Printer, err error) {
 	switch {
 	case code == clerrors.ExitInterrupted:
 		message = i18n.T("interrupted", "прервано")
-
+		// A request the interruption cut off fails as API_UNREACHABLE
+		// ("IAM unreachable", a hint about the proxy and "interrupt signal
+		// received"): that is Ctrl-C, not the network (QA-16).
 		if stderrors.As(err, &cliErr) && cliErr.Code != clerrors.CodeAPIUnreachable {
 			// e.g. deploy: which VM was left running and how to delete it.
 			message += ": " + cliErr.Message
@@ -861,6 +952,10 @@ func newVersionCmd() *cobra.Command {
 	}
 }
 
+// noEmptyValueAnnotation marks a flag whose empty value would be read as
+// «no flag»: another profile, no limit of projects, every group (D89;
+// «Риск», conclusion 38). Given empty — --flag= or a template's empty
+// variable — it is USAGE before the command starts.
 const noEmptyValueAnnotation = "evo_no_empty_value"
 
 // noEmptyValue marks the flags of fs named.
@@ -872,6 +967,10 @@ func noEmptyValue(fs *pflag.FlagSet, names ...string) {
 	}
 }
 
+// scopeFlags name where a write goes: an empty one moved it to the
+// project or the zone of the profile (D89, the owner's decision 10.11 on
+// conclusion 53 of «Риск»). Wherever they are declared — the global
+// scope, a command's own, a tool's argument — they are marked.
 var scopeFlags = []string{"project-id", "region", "zone"}
 
 // noEmptyScope marks the scope flags fs declares.

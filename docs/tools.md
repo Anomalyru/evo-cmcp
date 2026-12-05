@@ -333,5 +333,5 @@
 |---|---|---|---|---|---|
 | `workflow_app_list` | `evo workflow app-list` | нет | — | List Workflow Studio applications in the active project. | Приложения Workflow Studio в активном проекте |
 | `workflow_app_get` | `evo workflow app-get` | нет | `id` | Get Workflow Studio application metadata and current status by UUID from workflow_app_list. | Метаданные и состояние приложения Workflow Studio |
-| `workflow_run_list` | `evo workflow run-list` | нет | — | List Workflow Studio pipeline runs in the active project. | Запуски пайплайнов Workflow Studio в активном проекте |
+| `workflow_run_list` | `evo workflow run-list` | нет | — | List Workflow Studio pipeline runs in the active project (EDS API-key mode only). | Запуски пайплайнов Workflow Studio в активном проекте |
 | `workflow_run_get` | `evo workflow run-get` | нет | `id` | Get the status and metadata of a Workflow Studio run by UUID from workflow_run_list or an application. | Метаданные и состояние запуска Workflow Studio |

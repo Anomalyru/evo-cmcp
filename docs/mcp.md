@@ -507,11 +507,28 @@ Repo или `EVO_WORKFLOW_AUTH=eds` для Workflow Studio в окружении
 контракт [EDS CLI](https://github.com/cloud-ru/evolution-devservices-cli).
 При отказе API режим авторизации автоматически не меняется.
 
+Если ключ разрешён для обоих сервисов, можно запустить оба в режиме EDS.
+В этом примере `EDS_API_KEY` уже передан процессу из хранилища секретов:
+
+```sh
+EVO_REPO_AUTH=eds EVO_WORKFLOW_AUTH=eds EDS_PROJECT_ID="$PROJECT_ID" \
+  evo --profile agent mcp --read-only --allow-project "$PROJECT_ID" --toolsets repo,workflow
+```
+
+Для проверки доступа начните с `repo_list` и `workflow_app_list`. В режиме
+EDS также проверьте `workflow_space_list` и `workflow_pipeline_list`. Пустой
+список приложений без фильтра относится к пространству по умолчанию.
+Чтобы проверить другое пространство, возьмите его UUID из
+`workflow_space_list` и передайте `space_id` в `workflow_app_list`.
+
 Для обоих режимов действует `--allow-project`; проект нельзя
 переопределить аргументами инструмента. Оставьте `--read-only`, чтобы сервер
 объявлял только чтение. Для работы с записью оператор должен запустить
 сервер без `--read-only` и явно задать `EVO_DEVSERVICES_WRITE=1`.
 Каждый вызов записи требует превью и согласия с `confirmed=true`.
+MCP не объявляет запись без явного включения, а инструменты только для EDS
+показывает лишь при `EVO_WORKFLOW_AUTH=eds`. Успешное чтение подтверждает
+права на чтение, а разрешения на запись проверяет сам сервис.
 
 | Ресурс | Операции |
 |---|---|

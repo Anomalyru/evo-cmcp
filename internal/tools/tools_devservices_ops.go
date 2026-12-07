@@ -185,7 +185,7 @@ func declareDevServicesOps() {
 		if _, hasValue := op.props["value"]; hasValue {
 			cli.SecretFiles = map[string]bool{"value": true}
 		}
-		decls[op.name] = Decl{Project: true, Destructive: op.destructive, CLI: cli,
+		decls[op.name] = Decl{Project: true, Destructive: op.destructive, CLI: cli, WorkflowEDSOnly: op.api.iamBase == "",
 			RU: toolRU{Short: op.ru}, Untrusted: untrustedAnswer{whole: true}}
 	}
 }

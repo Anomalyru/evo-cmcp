@@ -46,6 +46,21 @@ type devServicesAccess struct {
 	bearer bool
 }
 
+// DevServicesMCPRestriction describes operator configuration, not a cloud
+// key's permissions. It leaves API authorization to each service.
+func DevServicesMCPRestriction(t Tool) string {
+	if t.Group != "repo" && t.Group != "workflow" {
+		return ""
+	}
+	if t.Decl.WorkflowEDSOnly && os.Getenv("EVO_WORKFLOW_AUTH") != "eds" {
+		return "requires EVO_WORKFLOW_AUTH=eds"
+	}
+	if t.Mutating && os.Getenv("EVO_DEVSERVICES_WRITE") != "1" {
+		return "requires EVO_DEVSERVICES_WRITE=1"
+	}
+	return ""
+}
+
 func (api devServicesAPI) access(ctx context.Context, eng *engine.Engine) (devServicesAccess, error) {
 	switch os.Getenv(api.authEnv) {
 	case "", "iam":
@@ -111,6 +126,7 @@ type edsApplication struct {
 	RepositoryID string `json:"repository_id,omitempty"`
 	PipelineID   string `json:"pipeline_id,omitempty"`
 	RunID        string `json:"run_id,omitempty"`
+	SpaceID      string `json:"space_id,omitempty"`
 	UpdatedAt    string `json:"updated_at,omitempty"`
 }
 
@@ -174,7 +190,7 @@ func edsRead[T any](r *Registry, api devServicesAPI, path, idArg string, filters
 			for k, values := range filters {
 				query[k] = values
 			}
-			for _, k := range []string{"search", "pipeline_id"} {
+			for _, k := range []string{"search", "pipeline_id", "space_id"} {
 				if value := stringArg(args, k); value != "" {
 					query.Set(k, value)
 				}

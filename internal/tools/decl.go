@@ -41,6 +41,9 @@ type Decl struct {
 	// k8s_add_addon with resolve_mode OVERWRITE replaces objects already in
 	// the cluster.
 	Destructive bool
+	// WorkflowEDSOnly marks a route that exists on the EDS public API
+	// but is not documented for the IAM endpoint.
+	WorkflowEDSOnly bool
 	// PartialConsent: the tool takes confirmed but needs it only for the
 	// calls this rule of its handler's gate says: k8s_kubectl for a command
 	// that is not a read (kubectlNeedsConsent), k8s_helm for install,
@@ -330,7 +333,7 @@ var decls = map[string]Decl{
 	"repo_get":           {Project: true, Untrusted: untrustedAnswer{whole: true}},
 	"workflow_app_list":  {Project: true, Untrusted: untrustedAnswer{whole: true}},
 	"workflow_app_get":   {Project: true, Untrusted: untrustedAnswer{whole: true}},
-	"workflow_run_list":  {Project: true, Untrusted: untrustedAnswer{whole: true}},
+	"workflow_run_list":  {Project: true, WorkflowEDSOnly: true, Untrusted: untrustedAnswer{whole: true}},
 	"workflow_run_get":   {Project: true, Untrusted: untrustedAnswer{whole: true}},
 
 	"ar_list": {Project: true, Untrusted: untrustedAnswer{fields: []string{"registries"}}},

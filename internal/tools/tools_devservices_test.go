@@ -50,7 +50,7 @@ func TestDevServicesReads(t *testing.T) {
 	}{
 		{"repo_list", "/repo/api/v1/project/" + project + "/repositories", "limit=7&offset=0&search=a%26b&sort=updated_at_desc&type=git", `{"repositories":[` + metadata + `]}`, "repositories", map[string]any{"limit": 7, "search": "a&b"}},
 		{"repo_get", "/repo/api/v1/project/" + project + "/repository/" + id, "", metadata, "id", map[string]any{"id": id}},
-		{"workflow_app_list", "/workflow/v1/project/" + project + "/application/list", "limit=50&offset=0&sort=created_at_desc", `{"applications":[` + metadata + `]}`, "applications", nil},
+		{"workflow_app_list", "/workflow/v1/project/" + project + "/application/list", "limit=50&offset=0&sort=created_at_desc&space_id=" + id, `{"applications":[` + metadata + `]}`, "applications", map[string]any{"space_id": id}},
 		{"workflow_app_get", "/workflow/v1/project/" + project + "/application/" + id, "", metadata, "id", map[string]any{"id": id}},
 		{"workflow_run_list", "/workflow/v1/project/" + project + "/run/list", "limit=50&offset=0&pipeline_id=" + id + "&with_config=false", `{"runs":[` + metadata + `]}`, "runs", map[string]any{"pipeline_id": id}},
 		{"workflow_run_get", "/workflow/v1/project/" + project + "/run/" + id, "", metadata, "id", map[string]any{"id": id}},

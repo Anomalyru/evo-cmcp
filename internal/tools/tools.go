@@ -1300,7 +1300,8 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "workflow_app_list",
 			Description: "List Workflow Studio applications in the active project. Returns names, statuses and related IDs.",
-			InputSchema: edsPageSchema(map[string]any{"search": strProp("Filter applications by name.")}),
+			InputSchema: edsPageSchema(map[string]any{"search": strProp("Filter applications by name."),
+				"space_id": uuidProp("Application-space UUID from workflow_space_list. The API uses its default space when omitted.")}),
 		},
 		{
 			Name:        "workflow_app_get",

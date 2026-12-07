@@ -83,7 +83,10 @@ type Decl struct {
 	RU  toolRU
 }
 
-func init() { declareTexts() }
+func init() {
+	declareTexts()
+	declareDevServicesOps()
+}
 
 // declareTexts puts the command and the Russian description of each tool
 // into its declaration. A tool with neither is not added.

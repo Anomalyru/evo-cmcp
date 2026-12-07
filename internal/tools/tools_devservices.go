@@ -17,6 +17,7 @@ import (
 
 	"github.com/cloud-ru/evo-cmcp/internal/engine"
 	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
+	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
 	"github.com/cloud-ru/evo-cmcp/internal/i18n"
 )
 
@@ -51,8 +52,7 @@ func (api devServicesAPI) access(ctx context.Context, eng *engine.Engine) (devSe
 		if api.iamBase == "" {
 			return devServicesAccess{}, clierrors.New(clierrors.CodeConfigInvalid,
 				i18n.T("This operation is unavailable in IAM mode", "Операция недоступна в режиме IAM"),
-				i18n.T("With IAM, read the application's run_id and use workflow_run_get. The run list requires EVO_WORKFLOW_AUTH=eds.",
-					"В режиме IAM возьмите run_id приложения и используйте workflow_run_get. Для списка запусков требуется EVO_WORKFLOW_AUTH=eds."))
+				i18n.T("This endpoint requires EVO_WORKFLOW_AUTH=eds.", "Для этого метода требуется EVO_WORKFLOW_AUTH=eds."))
 		}
 		if eng.Auth == nil {
 			return devServicesAccess{}, clierrors.New(clierrors.CodeAuthRequired,
@@ -148,15 +148,14 @@ func edsPageSchema(props map[string]any) map[string]any {
 // every path ID as a UUID; query arguments are encoded by url.Values.
 func edsRead[T any](r *Registry, api devServicesAPI, path, idArg string, filters url.Values) Handler {
 	return func(ctx context.Context, args map[string]any) (string, bool) {
-		eng, err := r.engineFor(ctx, nil)
+		if idArg != "" && !isUUID(stringArg(args, idArg)) {
+			return usageT("A resource UUID is required", "Требуется UUID ресурса"), true
+		}
+		eng, err := r.devServicesEngine(ctx)
 		if err != nil {
 			return errResult(err), true
 		}
 		project := eng.Config.ProjectID
-		if !isUUID(project) {
-			return errResult(clierrors.New(clierrors.CodeConfigInvalid,
-				i18n.T("The active evo project must be a UUID", "Активный проект evo должен быть UUID"), "")), true
-		}
 		ctx, cancel := callCtx(ctx)
 		defer cancel()
 		access, err := api.access(ctx, eng)
@@ -188,18 +187,45 @@ func edsRead[T any](r *Registry, api devServicesAPI, path, idArg string, filters
 			return errResult(err), true
 		}
 		answer := toJSON(out)
-		// Even a selected metadata field could reflect the active credential.
-		encodedSecret, _ := json.Marshal(access.secret)
-		if access.secret != "" && strings.Contains(answer, string(encodedSecret[1:len(encodedSecret)-1])) {
-			return errResult(clierrors.New(clierrors.CodeAPIError,
-				i18n.T("EDS API returned credential data", "API EDS вернул данные ключа доступа"), "")), true
-		}
-		return answer, false
+		return devServicesSafeAnswer(answer, access.secret)
 	}
 }
 
+func (r *Registry) devServicesEngine(ctx context.Context) (*engine.Engine, error) {
+	eng, err := r.engineFor(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !isUUID(eng.Config.ProjectID) {
+		return nil, clierrors.New(clierrors.CodeConfigInvalid,
+			i18n.T("The active evo project must be a UUID", "Активный проект evo должен быть UUID"), "")
+	}
+	return eng, nil
+}
+
+func devServicesSafeAnswer(answer, secret string) (string, bool) {
+	encodedSecret, _ := json.Marshal(secret)
+	if secret != "" && strings.Contains(answer, string(encodedSecret[1:len(encodedSecret)-1])) {
+		return errResult(clierrors.New(clierrors.CodeAPIError,
+			i18n.T("EDS API returned credential data", "API EDS вернул данные ключа доступа"), "")), true
+	}
+	return answer, false
+}
+
 func edsGet(ctx context.Context, client *http.Client, target string, access devServicesAccess, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	return edsRequest(ctx, client, http.MethodGet, target, access, nil, out)
+}
+
+func edsRequest(ctx context.Context, client *http.Client, method, target string, access devServicesAccess, data map[string]any, out any) error {
+	var requestBody io.Reader
+	if data != nil {
+		encoded, err := json.Marshal(data)
+		if err != nil {
+			return usageErr("Invalid DevServices request body", "Некорректные данные запроса DevServices")
+		}
+		requestBody = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, requestBody)
 	if err != nil {
 		return clierrors.New(clierrors.CodeAPIError, i18n.T("Invalid EDS API request", "Некорректный запрос к API EDS"), "")
 	}
@@ -209,6 +235,14 @@ func edsGet(ctx context.Context, client *http.Client, target string, access devS
 		req.Header.Set("X-API-KEY", access.secret)
 	}
 	req.Header.Set("Accept", "application/json")
+	if requestBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if method != http.MethodGet {
+		if err := httpretry.NoteWrite(ctx); err != nil {
+			return err
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -217,7 +251,7 @@ func edsGet(ctx context.Context, client *http.Client, target string, access devS
 		return clierrors.New(clierrors.CodeAPIUnreachable, i18n.T("EDS API request failed", "Не удалось обратиться к API EDS"), "")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && (method == http.MethodGet || resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		code := clierrors.CodeAPIError
 		hint := ""
 		switch resp.StatusCode {
@@ -235,9 +269,15 @@ func edsGet(ctx context.Context, client *http.Client, target string, access devS
 		// Never return an upstream error message or the raw response body.
 		return clierrors.New(code, i18n.Tf("DevServices API returned HTTP %d", "API DevServices вернул HTTP %d", resp.StatusCode), hint)
 	}
+	if out == nil || resp.StatusCode == http.StatusNoContent {
+		return nil
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, edsMaxResponse+1))
 	size := len(body)
 	body = bytes.TrimSpace(body)
+	if err == nil && size == 0 && method != http.MethodGet {
+		return nil
+	}
 	if err != nil || size > edsMaxResponse || len(body) == 0 || body[0] != '{' || json.Unmarshal(body, out) != nil {
 		return clierrors.New(clierrors.CodeAPIError, i18n.T("Invalid or oversized EDS response", "Некорректный или слишком большой ответ EDS"), "")
 	}

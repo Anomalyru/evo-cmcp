@@ -1748,6 +1748,7 @@ func (s *Registry) registerTools() {
 		"stack_status":         s.handleStackStatus,
 		"stack_destroy":        s.gated("stack_destroy", s.planStackDestroy),
 	}
+	s.registerDevServicesOps()
 }
 
 // --- handlers ---
